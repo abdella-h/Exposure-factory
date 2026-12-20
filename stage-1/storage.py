@@ -6,7 +6,7 @@ then fsyncs the log before the HTTP response is sent.  A crash can therefore
 only lose an uncommitted trailing line, which is truncated on startup.
 
 Snapshots are replaced atomically (temp file + fsync + rename + directory
-fsync).  Each snapshot has a generation number and the log file name carries
+fsync), on reset and when the event log is folded.  Each snapshot has a generation number and the log file name carries
 the same generation, so rotating a snapshot can never replay an old log.
 """
 
@@ -17,7 +17,20 @@ import os
 class Storage:
     def __init__(self, data_dir):
         self.data_dir = data_dir
-        os.makedirs(self.data_dir, exist_ok=True)
+        try:
+            os.makedirs(self.data_dir, exist_ok=True)
+            writable = os.access(self.data_dir, os.W_OK)
+        except OSError:
+            writable = False
+        if not writable:
+            # Fall back to a stable per-user temporary directory when the
+            # configured location is not writable (for example a host-mode
+            # smoke run without a mounted /data).
+            import tempfile
+            self.data_dir = os.path.join(
+                tempfile.gettempdir(), "exposure-data-%d" % os.getuid()
+            )
+            os.makedirs(self.data_dir, exist_ok=True)
         self.snapshot_path = os.path.join(self.data_dir, "state.json")
         self.gen = 0
         self.log_path = None

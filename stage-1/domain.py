@@ -13,10 +13,8 @@ internal locking.
 from bisect import bisect_right
 from functools import lru_cache
 
-from validation import parse_version, state_digest
+from validation import parse_version
 
-EXPORT_FORMAT = "exposure-stage1-state"
-EXPORT_VERSION = 1
 TEAM_PREFIX = "team:"
 
 
@@ -62,7 +60,6 @@ class World:
         self._inside_cache = {}         # (advisory_id, version) -> bool
         self._outside_cache = {}        # advisory_id -> (stamp, parsed, texts)
         self._release_count = {}        # package -> number of releases seen
-        self._sorted_keys = None        # cached sorted exposure keys
         # derived indexes
         self.advisories_by_package = {}  # package -> set(advisory_id)
         self.deployments_by_package = {}  # package -> set(deployment_id)
@@ -83,7 +80,6 @@ class World:
         self.exposures_by_dep = {}
         for dep_id, adv_id in self.exposures:
             self.exposures_by_dep.setdefault(dep_id, set()).add(adv_id)
-        self._sorted_keys = None
 
     # ------------------------------------------------------------------
     # persistence
@@ -231,20 +227,6 @@ class World:
                 "response": rec["response"],
             }
         self._rebuild_indexes()
-
-    def export_doc(self):
-        state = self._state_dict()
-        return {
-            "format": EXPORT_FORMAT,
-            "version": EXPORT_VERSION,
-            "state": state,
-            "digest": state_digest(state),
-        }
-
-    def import_state(self, doc):
-        """Replace all state with an exported document, durably."""
-        self._load_state_dict(doc["state"])
-        self.storage.replace_state(self._state_dict())
 
     def reset(self, teams, deployments, feed_token, scanner_token, ops_token):
         """Replace all state with the reset document, durably."""

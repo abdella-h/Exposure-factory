@@ -9,7 +9,6 @@ the ids in the path, the body, a repeated idempotency key, stale_time, then
 the state the request needs.
 """
 
-import hashlib
 import json
 import os
 import re
@@ -175,166 +174,6 @@ def validate_reset(body):
 SCAN_ITEM_KEYS = ("package", "version")
 
 
-def validate_export_doc(doc):
-    """Strictly validate a document produced by export; return it or 422."""
-    def bad():
-        fail("document was not produced by this service")
-
-    if not isinstance(doc, dict):
-        bad()
-    if set(doc.keys()) != {"format", "version", "state", "digest"}:
-        bad()
-    if doc["format"] != "exposure-stage1-state" or doc["version"] != 1:
-        bad()
-    state = doc["state"]
-    if not isinstance(state, dict):
-        bad()
-    expected = {
-        "teams", "deployments", "releases", "advisories", "plans",
-        "exposures", "tokens", "used_tokens", "highest_day", "idem",
-    }
-    if set(state.keys()) != expected:
-        bad()
-    try:
-        canonical = canonical_json(state)
-    except Exception:
-        bad()
-    if doc["digest"] != hashlib.sha256(canonical.encode("utf-8")).hexdigest():
-        bad()
-    # Deep structural validation so a hand-crafted state can't crash replay.
-    try:
-        if not isinstance(state["teams"], list):
-            bad()
-        for tid in state["teams"]:
-            require_id(tid, "team_id")
-        if not isinstance(state["deployments"], dict):
-            bad()
-        for dep_id, dep in state["deployments"].items():
-            require_id(dep_id, "deployment_id")
-            require_object(
-                dep, "deployment",
-                ("team_id", "criticality", "windows", "history",
-                 "packages", "last_scan_day"),
-                ("team_id", "criticality", "windows", "history",
-                 "packages", "last_scan_day"),
-            )
-            require_id(dep["team_id"], "team_id")
-            require_int(dep["criticality"], "criticality", 1, 5)
-            require_windows(dep["windows"])
-            if not isinstance(dep["history"], list):
-                bad()
-            for entry in dep["history"]:
-                require_object(
-                    entry, "history",
-                    ("day", "criticality", "windows"),
-                    ("day", "criticality", "windows"),
-                )
-                require_int(entry["day"], "day", 0)
-                require_int(entry["criticality"], "criticality", 1, 5)
-                require_windows(entry["windows"])
-            if not isinstance(dep["packages"], dict):
-                bad()
-            for package, version in dep["packages"].items():
-                require_package(package)
-                require_version(version, "version")
-            if dep["last_scan_day"] is not None:
-                require_int(dep["last_scan_day"], "last_scan_day", 0)
-        if not isinstance(state["releases"], list):
-            bad()
-        for rel in state["releases"]:
-            require_object(
-                rel, "release", ("package", "version", "day"),
-                ("package", "version", "day"),
-            )
-            require_package(rel["package"])
-            require_version(rel["version"], "version")
-            require_int(rel["day"], "day", 0)
-        if not isinstance(state["advisories"], dict):
-            bad()
-        for adv_id, adv in state["advisories"].items():
-            require_id(adv_id, "advisory_id")
-            require_object(
-                adv, "advisory",
-                ("advisory_id", "package", "ranges", "severity", "likelihood",
-                 "published_day", "exploited_day"),
-                ("advisory_id", "package", "ranges", "severity", "likelihood",
-                 "published_day", "exploited_day"),
-            )
-            if adv["advisory_id"] != adv_id:
-                bad()
-            require_package(adv["package"])
-            require_ranges(adv["ranges"])
-            require_int(adv["severity"], "severity", 0, 100)
-            require_int(adv["likelihood"], "likelihood", 0, 1000)
-            require_int(adv["published_day"], "published_day", 0)
-            if adv["exploited_day"] is not None:
-                require_int(adv["exploited_day"], "exploited_day", 0)
-        if not isinstance(state["plans"], list):
-            bad()
-        for plan in state["plans"]:
-            require_object(
-                plan, "plan", ("day", "slots", "upgrades"),
-                ("day", "slots", "upgrades"),
-            )
-            require_int(plan["day"], "day", 0)
-            require_int(plan["slots"], "slots", 0, 1000)
-            if not isinstance(plan["upgrades"], list):
-                bad()
-            for upg in plan["upgrades"]:
-                require_object(
-                    upg, "upgrade",
-                    ("deployment_id", "package", "version"),
-                    ("deployment_id", "package", "version"),
-                )
-                require_id(upg["deployment_id"], "deployment_id")
-                require_package(upg["package"])
-                require_version(upg["version"], "version")
-        if not isinstance(state["exposures"], list):
-            bad()
-        for rec in state["exposures"]:
-            require_object(
-                rec, "exposure",
-                ("deployment_id", "advisory_id", "opened_day", "fix_by"),
-                ("deployment_id", "advisory_id", "opened_day", "fix_by"),
-            )
-            require_id(rec["deployment_id"], "deployment_id")
-            require_id(rec["advisory_id"], "advisory_id")
-            require_int(rec["opened_day"], "opened_day", 0)
-            require_int(rec["fix_by"], "fix_by", 0)
-        if not isinstance(state["tokens"], dict):
-            bad()
-        for token, identity in state["tokens"].items():
-            if not isinstance(token, str) or token == "":
-                bad()
-            if not isinstance(identity, str) or identity == "":
-                bad()
-        if not isinstance(state["used_tokens"], list):
-            bad()
-        for token in state["used_tokens"]:
-            if not isinstance(token, str) or token == "":
-                bad()
-        require_int(state["highest_day"], "highest_day", 0)
-        if not isinstance(state["idem"], list):
-            bad()
-        for rec in state["idem"]:
-            require_object(
-                rec, "idem",
-                ("caller", "key", "path", "body", "status", "response"),
-                ("caller", "key", "path", "body", "status", "response"),
-            )
-            for field in ("caller", "key", "path", "body"):
-                if not isinstance(rec[field], str):
-                    bad()
-            require_int(rec["status"], "status", 100, 599)
-            if not isinstance(rec["response"], dict):
-                bad()
-    except ApiError as err:
-        if err.message == "document was not produced by this service":
-            raise
-        bad()
-    return doc
-
-
 # ----------------------------------------------------------------------
 # request handler
 # ----------------------------------------------------------------------
@@ -360,12 +199,24 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(422, "validation_failed", "invalid Content-Length")
         self.raw_body = self.rfile.read(size) if size else b""
 
+    # Routing records the response; only _flush writes it to the socket, and
+    # that always happens after the state lock has been released, so a slow
+    # client can never hold up the other in-flight requests.
     def _send(self, status, payload=None, extra_headers=None):
+        self._response = (status, payload, extra_headers)
+
+    def _flush(self):
+        response = self._response
+        if response is None:
+            return
+        self._response = None
+        status, payload, extra_headers = response
         body = b"" if payload is None else json_bytes(payload)
         self.send_response(status)
         if payload is not None:
             self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
+        if status != 204:
+            self.send_header("Content-Length", str(len(body)))
         if extra_headers:
             for name, value in extra_headers.items():
                 self.send_header(name, value)
@@ -373,35 +224,39 @@ class Handler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
-    def _error(self, err):
-        self._send(err.status, err.payload())
-
     def _dispatch(self, method):
+        self._response = None
         try:
-            self.raw_body = None
-            parsed = urlparse(self.path)
-            path = parsed.path
-            if len(path) > 1 and path.endswith("/"):
-                path = path.rstrip("/") or "/"
-            query = parse_qs(parsed.query, keep_blank_values=True)
-            if method == "GET" and path == "/health":
-                self._send(200, {"status": "ok"})
-                return
-            # Always consume the body first so keep-alive stays in sync.
-            self._read_body()
-            with self.server.app.lock:
-                self._route(method, path, query)
+            self._route_request(method)
         except ApiError as err:
-            self._error(err)
+            self._send(err.status, err.payload())
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
+            return
         except Exception:  # pragma: no cover - defensive
-            try:
-                self._error(
-                    ApiError(500, "internal_error", "internal server error")
-                )
-            except Exception:
-                self.close_connection = True
+            self._response = None
+            self._send(500, ApiError(
+                500, "internal_error", "internal server error"
+            ).payload())
+        try:
+            self._flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def _route_request(self, method):
+        self.raw_body = None
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if len(path) > 1 and path.endswith("/"):
+            path = path.rstrip("/") or "/"
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        if method == "GET" and path == "/health":
+            self._send(200, {"status": "ok"})
+            return
+        # Always consume the body first so keep-alive stays in sync.
+        self._read_body()
+        with self.server.app.lock:
+            self._route(method, path, query)
 
     def do_GET(self):
         self._dispatch("GET")
@@ -436,20 +291,6 @@ class Handler(BaseHTTPRequestHandler):
                 spec["teams"], spec["deployments"],
                 spec["feed_token"], spec["scanner_token"], spec["ops_token"],
             )
-            self._send(204)
-            return
-
-        if path == "/_test/export":
-            if method != "GET":
-                raise ApiError(404, "not_found", "no such endpoint")
-            self._send(200, app.world.export_doc())
-            return
-
-        if path == "/_test/import":
-            if method != "POST":
-                raise ApiError(404, "not_found", "no such endpoint")
-            doc = validate_export_doc(read_json(self))
-            app.world.import_state(doc)
             self._send(204)
             return
 

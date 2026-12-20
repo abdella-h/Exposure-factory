@@ -128,7 +128,3 @@ def json_bytes(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode(
         "utf-8"
     )
-
-
-def state_digest(state):
-    return hashlib.sha256(canonical_json(state).encode("utf-8")).hexdigest()

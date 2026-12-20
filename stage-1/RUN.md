@@ -41,8 +41,8 @@ Every mutating request appends one JSON line holding the whole transaction to
 sent. A response already sent therefore survives a `SIGKILL`. On startup the
 service loads `/data/state.json` and replays the log of the current generation,
 truncating any partial trailing line left by an abrupt kill.
-`POST /_test/reset` and `POST /_test/import` atomically replace the snapshot
-(temp file, `fsync`, `rename`, directory `fsync`) and rotate to a fresh log.
+`POST /_test/reset` atomically replaces the snapshot
+(temp file, `fsync`, `rename`, directory `fsync`) and rotates to a fresh log.
 
 ## Endpoints
 
@@ -50,8 +50,6 @@ truncating any partial trailing line left by an abrupt kill.
 |---|---|---|
 | GET | `/health` | none |
 | POST | `/_test/reset` | none |
-| GET | `/_test/export` | none |
-| POST | `/_test/import` | none |
 | POST | `/tokens` | ops |
 | POST | `/releases` | feed |
 | POST | `/advisories` | feed |
