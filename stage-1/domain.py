@@ -13,20 +13,15 @@ internal locking.
 from bisect import bisect_right
 from functools import lru_cache
 
-from validation import parse_version
+from validation import (
+    EXPORT_FORMAT,
+    EXPORT_VERSION,
+    digest_of,
+    fix_window,
+    parse_version,
+)
 
 TEAM_PREFIX = "team:"
-
-
-def fix_window(severity):
-    """Days an exposure may stay open, from the advisory severity (§9)."""
-    if severity >= 90:
-        return 7
-    if severity >= 70:
-        return 30
-    if severity >= 40:
-        return 90
-    return 180
 
 
 @lru_cache(maxsize=1 << 16)
@@ -52,6 +47,7 @@ class World:
         self.advisories = {}            # advisory_id -> record
         self.plans = {}                 # day -> {day, slots, upgrades}
         self.exposures = {}             # (deployment_id, advisory_id) -> record
+        self.closed_exposures = []      # closed exposures, in closing order
         self.tokens = {}                # token -> caller identity
         self.used_tokens = set()        # every token ever handed out
         self.highest_day = 0
@@ -154,6 +150,7 @@ class World:
                 }
                 for key, rec in self.exposures.items()
             ],
+            "closed_exposures": [dict(rec) for rec in self.closed_exposures],
             "tokens": dict(self.tokens),
             "used_tokens": sorted(self.used_tokens),
             "highest_day": self.highest_day,
@@ -216,6 +213,9 @@ class World:
                 "opened_day": rec["opened_day"],
                 "fix_by": rec["fix_by"],
             }
+        self.closed_exposures = [
+            dict(rec) for rec in doc.get("closed_exposures", ())
+        ]
         self.tokens = dict(doc["tokens"])
         self.used_tokens = set(doc["used_tokens"])
         self.highest_day = doc["highest_day"]
@@ -247,6 +247,25 @@ class World:
                 "packages": {},
                 "last_scan_day": None,
             }
+        self._rebuild_indexes()
+        self.storage.replace_state(self._state_dict())
+
+    # ------------------------------------------------------------------
+    # state transfer (§13)
+    # ------------------------------------------------------------------
+    def export_doc(self):
+        """A complete, self-identifying state document for POST /_test/import."""
+        payload = self._state_dict()
+        return {
+            "format": EXPORT_FORMAT,
+            "version": EXPORT_VERSION,
+            "digest": digest_of(payload),
+            "payload": payload,
+        }
+
+    def import_state(self, doc):
+        """Replace all state with a validated export document, durably."""
+        self._load_state_dict(doc)
         self._rebuild_indexes()
         self.storage.replace_state(self._state_dict())
 
@@ -383,8 +402,15 @@ class World:
                     and self.version_inside(adv_id, version)
                 )
                 if not inside:
-                    del self.exposures[(dep_id, adv_id)]
+                    record = self.exposures.pop((dep_id, adv_id))
                     existing.discard(adv_id)
+                    self.closed_exposures.append({
+                        "deployment_id": dep_id,
+                        "advisory_id": adv_id,
+                        "opened_day": record["opened_day"],
+                        "fix_by": record["fix_by"],
+                        "closed_day": day,
+                    })
         for package, version in dep["packages"].items():
             for adv_id in self.advisories_by_package.get(package, ()):
                 adv = self.advisories[adv_id]

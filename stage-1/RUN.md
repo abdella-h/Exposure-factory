@@ -50,6 +50,8 @@ truncating any partial trailing line left by an abrupt kill.
 |---|---|---|
 | GET | `/health` | none |
 | POST | `/_test/reset` | none |
+| GET | `/_test/export` | none |
+| POST | `/_test/import` | none |
 | POST | `/tokens` | ops |
 | POST | `/releases` | feed |
 | POST | `/advisories` | feed |
@@ -66,7 +68,7 @@ All endpoints except `/health` and `/_test/*` need
 `Authorization: Bearer <token>`. The seven mutating endpoints above
 (`/tokens`, `/releases`, `/advisories`, `/advisories/{id}/exploited`,
 `/deployments/{id}/scans`, `/deployments/{id}/changes`, `/plans`) also need an
-`Idempotency-Key` header of 1 to 200 characters.
+`Idempotency-Key` header of 1 to 200 characters, sent exactly once.
 
 ## Notes on behaviour
 
@@ -79,3 +81,21 @@ All endpoints except `/health` and `/_test/*` need
   windows include the plan's day, ranked by weight, one upgrade per
   deployment and package to the oldest released version outside every range of
   that advisory.
+- `GET /_test/export` returns a self-identifying document (`format`, `version`,
+  `digest`, `payload`) holding everything a later request can observe: teams,
+  deployments with their change history, releases, advisories with publication
+  and exploitation days, open exposures (`opened_day`, `fix_by`), closed
+  exposures with `closed_day`, plans, every current token, every token ever
+  held, the highest accepted day and the whole §12 response store including
+  recorded refusals.
+- `POST /_test/import` accepts only a document this service could have
+  produced: the format and version must match, the SHA-256 digest must match
+  the payload, every field must be present exactly once with the right type and
+  range, and the state must satisfy the invariants the service maintains (an
+  exposure's `fix_by` follows its severity, an open exposure needs an affected
+  version, a deployment only runs released versions, a plan upgrades to a
+  released version, a token belongs to a listed team, no day exceeds the
+  highest day). Anything else is `422 validation_failed` and leaves the current
+  state untouched. A successful import is written to disk before the `204` is
+  sent, so `SIGKILL` right after it restores the imported state, including the
+  §12 response store; a restart replays nothing else over it.

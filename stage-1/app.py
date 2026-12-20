@@ -34,6 +34,7 @@ from validation import (
     require_windows,
     canonical_json,
     json_bytes,
+    validate_export_doc,
 )
 
 
@@ -96,9 +97,12 @@ def require_day(body, field="day"):
 
 
 def idempotency_key(handler):
-    key = handler.headers.get("Idempotency-Key")
-    if key is None:
+    values = handler.headers.get_all("Idempotency-Key")
+    if not values:
         fail("missing Idempotency-Key header")
+    if len(values) > 1:
+        fail("Idempotency-Key must be sent once")
+    key = values[0]
     if not (1 <= len(key) <= 200):
         fail("Idempotency-Key must be 1 to 200 characters")
     return key
@@ -281,6 +285,20 @@ class Handler(BaseHTTPRequestHandler):
 
         if method == "GET" and path == "/health":
             self._send(200, {"status": "ok"})
+            return
+
+        if path == "/_test/export":
+            if method != "GET":
+                raise ApiError(404, "not_found", "no such endpoint")
+            self._send(200, app.world.export_doc())
+            return
+
+        if path == "/_test/import":
+            if method != "POST":
+                raise ApiError(404, "not_found", "no such endpoint")
+            doc = validate_export_doc(read_json(self))
+            app.world.import_state(doc)
+            self._send(204)
             return
 
         if path == "/_test/reset":
