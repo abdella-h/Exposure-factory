@@ -1,0 +1,1020 @@
+"""HTTP layer for the Exposure Stage 1 service.
+
+Standard library only (no runtime dependency installation needed), one thread
+per connection, and one global lock around every request so concurrent callers
+always observe a consistent snapshot.
+
+Request checks follow the fixed order of §4: token, what the caller may do,
+the ids in the path, the body, a repeated idempotency key, stale_time, then
+the state the request needs.
+"""
+
+import hashlib
+import json
+import os
+import re
+import signal
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+from domain import World, TEAM_PREFIX
+from storage import Storage
+from validation import (
+    ID_RE,
+    ApiError,
+    fail,
+    require_id,
+    require_int,
+    require_list,
+    require_object,
+    require_package,
+    require_ranges,
+    require_version,
+    require_windows,
+    canonical_json,
+    json_bytes,
+)
+
+
+# ----------------------------------------------------------------------
+# authentication helpers
+# ----------------------------------------------------------------------
+def identity_of_team(team_id):
+    return TEAM_PREFIX + team_id
+
+
+def team_of_identity(identity):
+    if identity.startswith(TEAM_PREFIX):
+        return identity[len(TEAM_PREFIX):]
+    return None
+
+
+def require_role(identity, role):
+    if identity != role:
+        raise ApiError(403, "forbidden", "caller may not make this call")
+
+
+def require_team_or_ops(identity):
+    """Return the caller's team id, or None for ops; refuse others."""
+    if identity == "ops":
+        return None
+    team = team_of_identity(identity)
+    if team is not None:
+        return team
+    raise ApiError(403, "forbidden", "caller may not make this call")
+
+
+# ----------------------------------------------------------------------
+# body parsing / validation
+# ----------------------------------------------------------------------
+def read_json(handler, limit=256 * 1024 * 1024):
+    raw = handler.raw_body
+    if raw is None:
+        raise ApiError(422, "validation_failed", "missing request body")
+    if len(raw) > limit:
+        raise ApiError(422, "validation_failed", "request body too large")
+    if not raw.strip():
+        raise ApiError(422, "validation_failed", "missing request body")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ApiError(422, "validation_failed", "malformed JSON body")
+
+
+def require_path_id(value, field):
+    """A malformed or unknown id in a path is 404 not_found (§4)."""
+    if not ID_RE.match(value):
+        raise ApiError(404, "not_found", "unknown %s" % field)
+    return value
+
+
+def require_day(body, field="day"):
+    if field not in body:
+        fail("missing %r" % field)
+    return require_int(body[field], field, 0)
+
+
+def idempotency_key(handler):
+    key = handler.headers.get("Idempotency-Key")
+    if key is None:
+        fail("missing Idempotency-Key header")
+    if not (1 <= len(key) <= 200):
+        fail("Idempotency-Key must be 1 to 200 characters")
+    return key
+
+
+# ----------------------------------------------------------------------
+# reset and import documents
+# ----------------------------------------------------------------------
+def validate_reset(body):
+    require_object(
+        body,
+        "body",
+        ("teams", "deployments", "feed_token", "scanner_token", "ops_token"),
+        ("teams", "deployments", "feed_token", "scanner_token", "ops_token"),
+    )
+    teams_list = require_list(body["teams"], "teams")
+    tokens = set()
+    teams = []
+    team_ids = set()
+    for item in teams_list:
+        require_object(item, "team", ("team_id", "token"), ("team_id", "token"))
+        team_id = require_id(item["team_id"], "team_id")
+        token = item["token"]
+        if not isinstance(token, str) or token == "":
+            fail("team token must be a non-empty string")
+        if team_id in team_ids:
+            fail("team_id values must be unique")
+        if token in tokens:
+            fail("tokens must be unique")
+        team_ids.add(team_id)
+        tokens.add(token)
+        teams.append((team_id, token))
+    deployments_list = require_list(body["deployments"], "deployments")
+    deployments = {}
+    for item in deployments_list:
+        require_object(
+            item,
+            "deployment",
+            ("deployment_id", "team_id", "criticality", "windows"),
+            ("deployment_id", "team_id", "criticality", "windows"),
+        )
+        dep_id = require_id(item["deployment_id"], "deployment_id")
+        if dep_id in deployments:
+            fail("deployment_id values must be unique")
+        team_id = require_id(item["team_id"], "team_id")
+        if team_id not in team_ids:
+            fail("deployment team_id must be a listed team")
+        criticality = require_int(item["criticality"], "criticality", 1, 5)
+        windows = require_windows(item["windows"])
+        deployments[dep_id] = {
+            "team_id": team_id,
+            "criticality": criticality,
+            "windows": windows,
+        }
+    extra = []
+    for field in ("feed_token", "scanner_token", "ops_token"):
+        value = body[field]
+        if not isinstance(value, str) or value == "":
+            fail("%s must be a non-empty string" % field)
+        if value in tokens:
+            fail("tokens must be unique")
+        tokens.add(value)
+        extra.append(value)
+    return {
+        "teams": teams,
+        "deployments": deployments,
+        "feed_token": extra[0],
+        "scanner_token": extra[1],
+        "ops_token": extra[2],
+    }
+
+
+SCAN_ITEM_KEYS = ("package", "version")
+
+
+def validate_export_doc(doc):
+    """Strictly validate a document produced by export; return it or 422."""
+    def bad():
+        fail("document was not produced by this service")
+
+    if not isinstance(doc, dict):
+        bad()
+    if set(doc.keys()) != {"format", "version", "state", "digest"}:
+        bad()
+    if doc["format"] != "exposure-stage1-state" or doc["version"] != 1:
+        bad()
+    state = doc["state"]
+    if not isinstance(state, dict):
+        bad()
+    expected = {
+        "teams", "deployments", "releases", "advisories", "plans",
+        "exposures", "tokens", "used_tokens", "highest_day", "idem",
+    }
+    if set(state.keys()) != expected:
+        bad()
+    try:
+        canonical = canonical_json(state)
+    except Exception:
+        bad()
+    if doc["digest"] != hashlib.sha256(canonical.encode("utf-8")).hexdigest():
+        bad()
+    # Deep structural validation so a hand-crafted state can't crash replay.
+    try:
+        if not isinstance(state["teams"], list):
+            bad()
+        for tid in state["teams"]:
+            require_id(tid, "team_id")
+        if not isinstance(state["deployments"], dict):
+            bad()
+        for dep_id, dep in state["deployments"].items():
+            require_id(dep_id, "deployment_id")
+            require_object(
+                dep, "deployment",
+                ("team_id", "criticality", "windows", "history",
+                 "packages", "last_scan_day"),
+                ("team_id", "criticality", "windows", "history",
+                 "packages", "last_scan_day"),
+            )
+            require_id(dep["team_id"], "team_id")
+            require_int(dep["criticality"], "criticality", 1, 5)
+            require_windows(dep["windows"])
+            if not isinstance(dep["history"], list):
+                bad()
+            for entry in dep["history"]:
+                require_object(
+                    entry, "history",
+                    ("day", "criticality", "windows"),
+                    ("day", "criticality", "windows"),
+                )
+                require_int(entry["day"], "day", 0)
+                require_int(entry["criticality"], "criticality", 1, 5)
+                require_windows(entry["windows"])
+            if not isinstance(dep["packages"], dict):
+                bad()
+            for package, version in dep["packages"].items():
+                require_package(package)
+                require_version(version, "version")
+            if dep["last_scan_day"] is not None:
+                require_int(dep["last_scan_day"], "last_scan_day", 0)
+        if not isinstance(state["releases"], list):
+            bad()
+        for rel in state["releases"]:
+            require_object(
+                rel, "release", ("package", "version", "day"),
+                ("package", "version", "day"),
+            )
+            require_package(rel["package"])
+            require_version(rel["version"], "version")
+            require_int(rel["day"], "day", 0)
+        if not isinstance(state["advisories"], dict):
+            bad()
+        for adv_id, adv in state["advisories"].items():
+            require_id(adv_id, "advisory_id")
+            require_object(
+                adv, "advisory",
+                ("advisory_id", "package", "ranges", "severity", "likelihood",
+                 "published_day", "exploited_day"),
+                ("advisory_id", "package", "ranges", "severity", "likelihood",
+                 "published_day", "exploited_day"),
+            )
+            if adv["advisory_id"] != adv_id:
+                bad()
+            require_package(adv["package"])
+            require_ranges(adv["ranges"])
+            require_int(adv["severity"], "severity", 0, 100)
+            require_int(adv["likelihood"], "likelihood", 0, 1000)
+            require_int(adv["published_day"], "published_day", 0)
+            if adv["exploited_day"] is not None:
+                require_int(adv["exploited_day"], "exploited_day", 0)
+        if not isinstance(state["plans"], list):
+            bad()
+        for plan in state["plans"]:
+            require_object(
+                plan, "plan", ("day", "slots", "upgrades"),
+                ("day", "slots", "upgrades"),
+            )
+            require_int(plan["day"], "day", 0)
+            require_int(plan["slots"], "slots", 0, 1000)
+            if not isinstance(plan["upgrades"], list):
+                bad()
+            for upg in plan["upgrades"]:
+                require_object(
+                    upg, "upgrade",
+                    ("deployment_id", "package", "version"),
+                    ("deployment_id", "package", "version"),
+                )
+                require_id(upg["deployment_id"], "deployment_id")
+                require_package(upg["package"])
+                require_version(upg["version"], "version")
+        if not isinstance(state["exposures"], list):
+            bad()
+        for rec in state["exposures"]:
+            require_object(
+                rec, "exposure",
+                ("deployment_id", "advisory_id", "opened_day", "fix_by"),
+                ("deployment_id", "advisory_id", "opened_day", "fix_by"),
+            )
+            require_id(rec["deployment_id"], "deployment_id")
+            require_id(rec["advisory_id"], "advisory_id")
+            require_int(rec["opened_day"], "opened_day", 0)
+            require_int(rec["fix_by"], "fix_by", 0)
+        if not isinstance(state["tokens"], dict):
+            bad()
+        for token, identity in state["tokens"].items():
+            if not isinstance(token, str) or token == "":
+                bad()
+            if not isinstance(identity, str) or identity == "":
+                bad()
+        if not isinstance(state["used_tokens"], list):
+            bad()
+        for token in state["used_tokens"]:
+            if not isinstance(token, str) or token == "":
+                bad()
+        require_int(state["highest_day"], "highest_day", 0)
+        if not isinstance(state["idem"], list):
+            bad()
+        for rec in state["idem"]:
+            require_object(
+                rec, "idem",
+                ("caller", "key", "path", "body", "status", "response"),
+                ("caller", "key", "path", "body", "status", "response"),
+            )
+            for field in ("caller", "key", "path", "body"):
+                if not isinstance(rec[field], str):
+                    bad()
+            require_int(rec["status"], "status", 100, 599)
+            if not isinstance(rec["response"], dict):
+                bad()
+    except ApiError as err:
+        if err.message == "document was not produced by this service":
+            raise
+        bad()
+    return doc
+
+
+# ----------------------------------------------------------------------
+# request handler
+# ----------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "Exposure/1.0"
+
+    # access logs would be noise under load and can slow responses
+    def log_message(self, fmt, *args):
+        return
+
+    def _read_body(self):
+        """Read the request body exactly once, before routing decisions."""
+        length = self.headers.get("Content-Length")
+        if length is None:
+            self.raw_body = b""
+            return
+        try:
+            size = int(length)
+        except (TypeError, ValueError):
+            raise ApiError(422, "validation_failed", "invalid Content-Length")
+        if size < 0:
+            raise ApiError(422, "validation_failed", "invalid Content-Length")
+        self.raw_body = self.rfile.read(size) if size else b""
+
+    def _send(self, status, payload=None, extra_headers=None):
+        body = b"" if payload is None else json_bytes(payload)
+        self.send_response(status)
+        if payload is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for name, value in extra_headers.items():
+                self.send_header(name, value)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _error(self, err):
+        self._send(err.status, err.payload())
+
+    def _dispatch(self, method):
+        try:
+            self.raw_body = None
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if len(path) > 1 and path.endswith("/"):
+                path = path.rstrip("/") or "/"
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            if method == "GET" and path == "/health":
+                self._send(200, {"status": "ok"})
+                return
+            # Always consume the body first so keep-alive stays in sync.
+            self._read_body()
+            with self.server.app.lock:
+                self._route(method, path, query)
+        except ApiError as err:
+            self._error(err)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception:  # pragma: no cover - defensive
+            try:
+                self._error(
+                    ApiError(500, "internal_error", "internal server error")
+                )
+            except Exception:
+                self.close_connection = True
+
+    def do_GET(self):
+        self._dispatch("GET")
+
+    def do_POST(self):
+        self._dispatch("POST")
+
+    def do_PUT(self):
+        self._dispatch("PUT")
+
+    def do_PATCH(self):
+        self._dispatch("PATCH")
+
+    def do_DELETE(self):
+        self._dispatch("DELETE")
+
+    # ------------------------------------------------------------------
+    # routing
+    # ------------------------------------------------------------------
+    def _route(self, method, path, query):
+        app = self.server.app
+
+        if method == "GET" and path == "/health":
+            self._send(200, {"status": "ok"})
+            return
+
+        if path == "/_test/reset":
+            if method != "POST":
+                raise ApiError(404, "not_found", "no such endpoint")
+            spec = validate_reset(read_json(self))
+            app.world.reset(
+                spec["teams"], spec["deployments"],
+                spec["feed_token"], spec["scanner_token"], spec["ops_token"],
+            )
+            self._send(204)
+            return
+
+        if path == "/_test/export":
+            if method != "GET":
+                raise ApiError(404, "not_found", "no such endpoint")
+            self._send(200, app.world.export_doc())
+            return
+
+        if path == "/_test/import":
+            if method != "POST":
+                raise ApiError(404, "not_found", "no such endpoint")
+            doc = validate_export_doc(read_json(self))
+            app.world.import_state(doc)
+            self._send(204)
+            return
+
+        # 1. token
+        identity = app.caller_for(self._bearer_token())
+
+        # match route and check role before reading any body
+        if method == "POST" and path == "/tokens":
+            require_role(identity, "ops")
+            return self._endpoint(
+                identity, path,
+                lambda body: self._validate_token_body(body),
+                lambda spec: self._op_tokens(identity, spec),
+            )
+
+        if method == "POST" and path == "/releases":
+            require_role(identity, "feed")
+            return self._endpoint(
+                identity, path,
+                lambda body: self._validate_release(body),
+                lambda spec: self._op_release(identity, spec),
+            )
+
+        if method == "POST" and path == "/advisories":
+            require_role(identity, "feed")
+            return self._endpoint(
+                identity, path,
+                lambda body: self._validate_advisory(body),
+                lambda spec: self._op_advisory(identity, spec),
+            )
+
+        m = re.match(r"^/advisories/([^/]+)/exploited\Z", path)
+        if m and method == "POST":
+            require_role(identity, "feed")
+            adv_id = require_path_id(m.group(1), "advisory")
+            if adv_id not in app.world.advisories:
+                raise ApiError(404, "not_found", "unknown advisory")
+            return self._endpoint(
+                identity, path,
+                lambda body: self._validate_day_only(body),
+                lambda day: self._op_exploited(identity, adv_id, day),
+            )
+
+        m = re.match(r"^/advisories/([^/]+)\Z", path)
+        if m and method == "GET":
+            require_role(identity, "ops")
+            adv_id = require_path_id(m.group(1), "advisory")
+            if adv_id not in app.world.advisories:
+                raise ApiError(404, "not_found", "unknown advisory")
+            self._send(200, {"advisory": app.world.advisory_view(adv_id)})
+            return
+
+        m = re.match(r"^/deployments/([^/]+)/scans\Z", path)
+        if m and method == "POST":
+            require_role(identity, "scanner")
+            dep_id = require_path_id(m.group(1), "deployment")
+            if dep_id not in app.world.deployments:
+                raise ApiError(404, "not_found", "unknown deployment")
+            return self._endpoint(
+                identity, path,
+                lambda body: self._validate_scan(body),
+                lambda spec: self._op_scan(identity, dep_id, spec),
+            )
+
+        m = re.match(r"^/deployments/([^/]+)/changes\Z", path)
+        if m and method == "POST":
+            require_role(identity, "ops")
+            dep_id = require_path_id(m.group(1), "deployment")
+            if dep_id not in app.world.deployments:
+                raise ApiError(404, "not_found", "unknown deployment")
+            return self._endpoint(
+                identity, path,
+                lambda body: self._validate_change(body),
+                lambda spec: self._op_change(identity, dep_id, spec),
+            )
+
+        m = re.match(r"^/deployments/([^/]+)\Z", path)
+        if m and method == "GET":
+            team = require_team_or_ops(identity)
+            dep_id = require_path_id(m.group(1), "deployment")
+            if dep_id not in app.world.deployments:
+                raise ApiError(404, "not_found", "unknown deployment")
+            if team is not None and (
+                app.world.deployments[dep_id]["team_id"] != team
+            ):
+                raise ApiError(404, "not_found", "unknown deployment")
+            self._send(
+                200, {"deployment": app.world.deployment_view(dep_id)}
+            )
+            return
+
+        if method == "GET" and path == "/exposures":
+            self._exposures(identity, query)
+            return
+
+        if method == "POST" and path == "/plans":
+            require_role(identity, "ops")
+            return self._endpoint(
+                identity, path,
+                lambda body: self._validate_plan(body),
+                lambda spec: self._op_plan(identity, spec),
+            )
+
+        if method == "GET" and path == "/summary":
+            require_role(identity, "ops")
+            self._send(200, app.world.summary())
+            return
+
+        raise ApiError(404, "not_found", "no such endpoint")
+
+    def _bearer_token(self):
+        auth = self.headers.get("Authorization")
+        if not auth:
+            return None
+        parts = auth.split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return ""
+        return parts[1].strip()
+
+    # ------------------------------------------------------------------
+    # generic idempotent POST endpoint
+    # ------------------------------------------------------------------
+    def _endpoint(self, identity, path, validate, action):
+        """Read+validate the body, then run one idempotent operation."""
+        body = read_json(self)
+        spec = validate(body)
+        raw_body = canonical_json(body)
+        key = idempotency_key(self)
+        self._idempotent(identity, key, path, raw_body, spec, action)
+
+    def _idempotent(self, identity, key, path, raw_body, spec, action):
+        app = self.server.app
+        world = app.world
+        existing = world.idem.get((identity, key))
+        if existing is not None:
+            if existing["path"] != path or existing["body"] != raw_body:
+                raise ApiError(
+                    409, "idempotency_key_reuse",
+                    "the key was already used with a different request",
+                )
+            self._send(existing["status"], existing["response"])
+            return
+        try:
+            status, payload, events = action(spec)
+        except ApiError as err:
+            # First response refused: remember it for retries (§12).
+            world.record_idem(
+                {
+                    "caller": identity, "key": key, "path": path,
+                    "body": raw_body, "status": err.status,
+                    "response": err.payload(),
+                }
+            )
+            raise
+        record = {
+            "caller": identity, "key": key, "path": path,
+            "body": raw_body, "status": status, "response": payload,
+        }
+        world.commit(events, record)
+        self._send(status, payload)
+
+    # ------------------------------------------------------------------
+    # body validators
+    # ------------------------------------------------------------------
+    def _validate_token_body(self, body):
+        require_object(
+            body, "body",
+            ("team_id", "token", "day", "role", "feed", "scanner"),
+            ("token", "day"),
+        )
+        token = body["token"]
+        if not isinstance(token, str) or token == "":
+            fail("token must be a non-empty string")
+        day = require_day(body)
+        team_id = None
+        if "team_id" in body:
+            team_id = require_id(body["team_id"], "team_id")
+        selectors = [
+            name for name in ("role", "feed", "scanner") if name in body
+        ]
+        if len(selectors) > 1:
+            fail("body names more than one of role, feed and scanner")
+        if not selectors:
+            if team_id is None:
+                fail("body must name a token target")
+            return {"team_id": team_id, "token": token, "day": day,
+                    "target": "team"}
+        name = selectors[0]
+        if name == "role":
+            role = body["role"]
+            if role not in ("feed", "scanner", "team"):
+                fail("role must be feed, scanner or team")
+            target = role
+        else:
+            if body[name] is not True:
+                fail("%s must be true" % name)
+            target = name
+        if target == "team":
+            if team_id is None:
+                fail("a team token needs team_id")
+        elif team_id is not None:
+            fail("body names both team_id and a feed or scanner role")
+        return {"team_id": team_id, "token": token, "day": day,
+                "target": target}
+
+    def _validate_release(self, body):
+        require_object(
+            body, "body", ("package", "version", "day"),
+            ("package", "version", "day"),
+        )
+        return {
+            "package": require_package(body["package"]),
+            "version": require_version(body["version"], "version"),
+            "day": require_day(body),
+        }
+
+    def _validate_advisory(self, body):
+        require_object(
+            body, "body",
+            ("advisory_id", "package", "ranges", "severity", "likelihood",
+             "day"),
+            ("advisory_id", "package", "ranges", "severity", "likelihood",
+             "day"),
+        )
+        return {
+            "advisory_id": require_id(body["advisory_id"], "advisory_id"),
+            "package": require_package(body["package"]),
+            "ranges": require_ranges(body["ranges"]),
+            "severity": require_int(body["severity"], "severity", 0, 100),
+            "likelihood": require_int(body["likelihood"], "likelihood", 0,
+                                      1000),
+            "day": require_day(body),
+        }
+
+    def _validate_day_only(self, body):
+        require_object(body, "body", ("day",), ("day",))
+        return require_day(body)
+
+    def _validate_scan(self, body):
+        require_object(body, "body", ("day", "packages"),
+                       ("day", "packages"))
+        packages_raw = require_list(body["packages"], "packages")
+        packages = []
+        seen = set()
+        for item in packages_raw:
+            require_object(item, "package", SCAN_ITEM_KEYS, SCAN_ITEM_KEYS)
+            package = require_package(item["package"])
+            if package in seen:
+                fail("a package may be listed only once")
+            seen.add(package)
+            version = require_version(item["version"], "version")
+            packages.append({"package": package, "version": version})
+        return {"day": require_day(body), "packages": packages}
+
+    def _validate_change(self, body):
+        require_object(body, "body", ("day", "criticality", "windows"),
+                       ("day",))
+        if "criticality" not in body and "windows" not in body:
+            fail("a change needs criticality, windows or both")
+        spec = {"day": require_day(body), "criticality": None,
+                "windows": None}
+        if "criticality" in body:
+            spec["criticality"] = require_int(
+                body["criticality"], "criticality", 1, 5
+            )
+        if "windows" in body:
+            spec["windows"] = require_windows(body["windows"])
+        return spec
+
+    def _validate_plan(self, body):
+        require_object(body, "body", ("day", "slots"), ("day", "slots"))
+        return {
+            "day": require_day(body),
+            "slots": require_int(body["slots"], "slots", 0, 1000),
+        }
+
+    # ------------------------------------------------------------------
+    # operations: validate state, then return events to commit
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _stale(day, world):
+        if day < world.highest_day:
+            raise ApiError(409, "stale_time", "day is older than the newest day")
+
+    def _op_tokens(self, identity, spec):
+        world = self.server.app.world
+        self._stale(spec["day"], world)
+        if spec["target"] == "team" and spec["team_id"] not in world.teams:
+            raise ApiError(404, "not_found", "unknown team")
+        if spec["token"] in world.used_tokens:
+            raise ApiError(409, "token_taken", "token was already used")
+        if spec["target"] == "team":
+            new_identity = identity_of_team(spec["team_id"])
+        else:
+            new_identity = spec["target"]
+        events = [
+            {
+                "t": "token", "identity": new_identity,
+                "token": spec["token"], "day": spec["day"],
+            }
+        ]
+        if spec["target"] == "team":
+            payload = {
+                "token": {"team_id": spec["team_id"], "day": spec["day"]}
+            }
+        else:
+            payload = {"token": {"role": spec["target"], "day": spec["day"]}}
+        return 200, payload, events
+
+    def _op_release(self, identity, spec):
+        world = self.server.app.world
+        self._stale(spec["day"], world)
+        if spec["version"] in world.released.get(spec["package"], ()):
+            raise ApiError(409, "already_released", "release already published")
+        events = [
+            {
+                "t": "release", "package": spec["package"],
+                "version": spec["version"], "day": spec["day"],
+            }
+        ]
+        payload = {
+            "release": {
+                "package": spec["package"],
+                "version": spec["version"],
+                "day": spec["day"],
+            }
+        }
+        return 201, payload, events
+
+    def _op_advisory(self, identity, spec):
+        world = self.server.app.world
+        self._stale(spec["day"], world)
+        if spec["advisory_id"] in world.advisories:
+            raise ApiError(409, "already_exists", "advisory already published")
+        events = [
+            {
+                "t": "advisory",
+                "advisory": {
+                    "advisory_id": spec["advisory_id"],
+                    "package": spec["package"],
+                    "ranges": spec["ranges"],
+                    "severity": spec["severity"],
+                    "likelihood": spec["likelihood"],
+                },
+                "day": spec["day"],
+            }
+        ]
+        payload = {
+            "advisory": {
+                "advisory_id": spec["advisory_id"],
+                "package": spec["package"],
+                "ranges": [
+                    {"introduced": r["introduced"], "fixed": r["fixed"]}
+                    for r in spec["ranges"]
+                ],
+                "severity": spec["severity"],
+                "likelihood": spec["likelihood"],
+                "published_day": spec["day"],
+                "exploited_day": None,
+            }
+        }
+        return 201, payload, events
+
+    def _op_exploited(self, identity, adv_id, day):
+        world = self.server.app.world
+        self._stale(day, world)
+        if world.advisories[adv_id]["exploited_day"] is not None:
+            raise ApiError(409, "already_exploited", "advisory already flagged")
+        events = [{"t": "exploited", "advisory_id": adv_id, "day": day}]
+        adv = world.advisories[adv_id]
+        payload = {
+            "advisory": {
+                "advisory_id": adv_id,
+                "package": adv["package"],
+                "ranges": [
+                    {"introduced": r["introduced"], "fixed": r["fixed"]}
+                    for r in adv["ranges"]
+                ],
+                "severity": adv["severity"],
+                "likelihood": adv["likelihood"],
+                "published_day": adv["published_day"],
+                "exploited_day": day,
+            }
+        }
+        return 200, payload, events
+
+    def _op_scan(self, identity, dep_id, spec):
+        world = self.server.app.world
+        self._stale(spec["day"], world)
+        for item in spec["packages"]:
+            if item["version"] not in world.released.get(item["package"], ()):
+                raise ApiError(409, "unknown_release", "no such release")
+        events = [
+            {
+                "t": "scan", "deployment_id": dep_id,
+                "packages": spec["packages"], "day": spec["day"],
+            }
+        ]
+        # Compute the response as the deployment looks on the scan's day.
+        dep = world.deployments[dep_id]
+        criticality, windows = world.values_at(dep_id, spec["day"])
+        packages = {p["package"]: p["version"] for p in spec["packages"]}
+        payload = {
+            "deployment": {
+                "deployment_id": dep_id,
+                "team_id": dep["team_id"],
+                "criticality": criticality,
+                "windows": list(windows),
+                "packages": [
+                    {"package": pkg, "version": packages[pkg]}
+                    for pkg in sorted(packages)
+                ],
+                "last_scan_day": spec["day"],
+            }
+        }
+        return 200, payload, events
+
+    def _op_change(self, identity, dep_id, spec):
+        world = self.server.app.world
+        self._stale(spec["day"], world)
+        events = [
+            {
+                "t": "change", "deployment_id": dep_id, "day": spec["day"],
+                "criticality": spec["criticality"], "windows": spec["windows"],
+            }
+        ]
+        old_crit, old_windows = world.values_at(dep_id, spec["day"])
+        new_crit = (spec["criticality"] if spec["criticality"] is not None
+                    else old_crit)
+        new_windows = (spec["windows"] if spec["windows"] is not None
+                       else list(old_windows))
+        dep = world.deployments[dep_id]
+        payload = {
+            "deployment": {
+                "deployment_id": dep_id,
+                "team_id": dep["team_id"],
+                "criticality": new_crit,
+                "windows": list(new_windows),
+                "packages": [
+                    {"package": pkg, "version": dep["packages"][pkg]}
+                    for pkg in sorted(dep["packages"])
+                ],
+                "last_scan_day": dep["last_scan_day"],
+            }
+        }
+        return 200, payload, events
+
+    def _op_plan(self, identity, spec):
+        world = self.server.app.world
+        self._stale(spec["day"], world)
+        if spec["day"] in world.plans:
+            raise ApiError(409, "already_planned", "a plan exists for that day")
+        upgrades = world.build_plan(spec["day"], spec["slots"])
+        events = [
+            {
+                "t": "plan", "day": spec["day"], "slots": spec["slots"],
+                "upgrades": upgrades,
+            }
+        ]
+        payload = {
+            "plan": {
+                "day": spec["day"],
+                "slots": spec["slots"],
+                "upgrades": [dict(u) for u in upgrades],
+            }
+        }
+        return 201, payload, events
+
+    # ------------------------------------------------------------------
+    # GET /exposures
+    # ------------------------------------------------------------------
+    def _exposures(self, identity, query):
+        app = self.server.app
+        world = app.world
+        team = require_team_or_ops(identity)
+
+        deployment_id = None
+        if "deployment_id" in query:
+            raw = query["deployment_id"]
+            if len(raw) != 1:
+                fail("deployment_id must be given once")
+            deployment_id = raw[0]
+            if (
+                not ID_RE.match(deployment_id)
+                or deployment_id not in world.deployments
+            ):
+                raise ApiError(404, "not_found", "unknown deployment")
+            if team is not None and (
+                world.deployments[deployment_id]["team_id"] != team
+            ):
+                raise ApiError(404, "not_found", "unknown deployment")
+
+        limit = 100
+        if "limit" in query:
+            raw = query["limit"]
+            if len(raw) != 1:
+                fail("limit must be given once")
+            if not re.match(r"^(0|[1-9][0-9]*)\Z", raw[0]):
+                fail("limit must be an integer")
+            limit = int(raw[0])
+            if limit < 1 or limit > 500:
+                fail("limit must be between 1 and 500")
+
+        after = None
+        if "after" in query:
+            raw = query["after"]
+            if len(raw) != 1:
+                fail("after must be given once")
+            parts = raw[0].split("/")
+            if len(parts) != 2:
+                fail("after must be two ids joined by /")
+            after = (
+                require_id(parts[0], "after deployment_id"),
+                require_id(parts[1], "after advisory_id"),
+            )
+
+        items, has_more = world.list_exposures(
+            team, deployment_id, after, limit
+        )
+        self._send(200, {"exposures": items, "has_more": has_more})
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 512
+
+
+class App:
+    def __init__(self, storage):
+        self.lock = threading.RLock()
+        self.world = World(storage)
+
+    def caller_for(self, token):
+        if token is None:
+            raise ApiError(401, "unauthenticated", "missing bearer token")
+        identity = self.world.tokens.get(token)
+        if identity is None:
+            raise ApiError(401, "unauthenticated", "unknown token")
+        return identity
+
+
+def main():
+    port = int(os.environ.get("PORT", "8080"))
+    data_dir = os.environ.get("DATA_DIR", "/data")
+    storage = Storage(data_dir)
+    app = App(storage)
+    server = Server(("0.0.0.0", port), Handler)
+    server.app = app
+
+    def stop(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    sys.stderr.write("exposure listening on %d\n" % port)
+    sys.stderr.flush()
+    try:
+        server.serve_forever()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        server.server_close()
+        storage.close()
+
+
+if __name__ == "__main__":
+    main()
